@@ -1,316 +1,142 @@
-# Prompt.py — Lexica v4.2 Final (Streamlit query_params fix + working regeneration)
-# Local LLM (Gemma 3:4B) + TF-IDF + LLM rescoring + encrypted logs (admin=root)
+# ---------------------------
+# Replacement block: safe Ollama + fallback behavior
+# Paste this in your Prompt.py replacing previous run_ollama / llm_rescore functions.
+# ---------------------------
+import re
+from sklearn.feature_extraction.text import TfidfVectorizer
+from math import ceil
 
-import os
-import shutil
-import subprocess
-import platform
-import time
-import pickle
-import base64
-import hashlib
-import io
-import uuid
-from typing import List, Tuple
-import pandas as pd
-import streamlit as st
-from sklearn.metrics.pairwise import cosine_similarity
-from cryptography.fernet import Fernet
+def is_ollama_available() -> bool:
+    # keep existing check logic but robust
+    return (shutil.which("ollama") is not None) or (os.path.exists(OLLAMA_CLI) and os.access(OLLAMA_CLI, os.X_OK))
 
-# ----------------------------
-# Config
-# ----------------------------
-DEFAULT_MODEL = "gemma3:4b"
-OLLAMA_CLI = shutil.which("ollama") or "/usr/local/bin/ollama"
-ENCRYPTED_LOG_FILE = "lexica_logs.enc"
-ADMIN_HASH_FILE = "lexica_admin.hash"
-DEFAULT_ADMIN_PASSWORD = "root"
-APP_WIDTH = "1000px"
-MAX_REGEN_ATTEMPTS = 7
+def _local_rule_rewrite(raw_prompt: str, aggressiveness: float) -> str:
+    """
+    Deterministic local fallback that 'improves' prompts using templates and heuristics.
+    It's not a real LLM, but makes the UI usable in deployments without Ollama.
+    """
+    text = raw_prompt.strip()
+    # simple heuristics: detect intent tokens
+    lower = text.lower()
+    parts = []
 
-# ----------------------------
-# Encryption helpers
-# ----------------------------
-def _derive_key(password: str, salt: bytes) -> bytes:
-    k = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 390000, dklen=32)
-    return base64.urlsafe_b64encode(k)
+    # If user asks to "write" or "create" a long text: add structure
+    if re.search(r'\b(write|compose|create|draft|make)\b', lower):
+        # determine length hint if present
+        m = re.search(r'(\b\d{1,4}\s*(?:word|words|min|minute|minutes)\b)', lower)
+        length = m.group(1) if m else "a medium-length"
+        parts.append(f"Write {length} {'' if 'script' in lower else 'piece'} that includes a clear hook, structure (intro, body, conclusion), and a call to action.")
+    # For "logo", "design", "image" prompts: add style specs
+    if re.search(r'\b(logo|design|image|illustration|icon)\b', lower):
+        parts.append("Specify style (minimal / flat / realistic), color palette, aspect ratio, and intended use (favicon, banner).")
+    # For "code" prompts:
+    if re.search(r'\b(code|script|function|implement|python|javascript)\b', lower):
+        parts.append("Include language, dependencies, example input/output, and constraints (performance, memory).")
+    # For "video", "script", "youtube":
+    if re.search(r'\b(video|youtube|yt|script)\b', lower):
+        parts.append("Include duration, hook, timestamps, B-roll suggestions, tone, and CTA.")
+    # If none matched, produce a general improvement
+    if not parts:
+        parts.append("Clarify the goal, desired length, tone, and any constraints. Provide 3–5 bullet point details.")
 
-def _generate_password_blob(password: str) -> bytes:
-    salt = os.urandom(16)
-    key = _derive_key(password, salt)
-    return base64.b64encode(salt + key)
+    # Aggressiveness modifies how opinionated rewrite is
+    if aggressiveness >= 0.75:
+        tone_note = "Be direct and prescriptive; add specific examples and exact formatting."
+    elif aggressiveness >= 0.4:
+        tone_note = "Be helpful and specific; add structure and examples."
+    else:
+        tone_note = "Be conservative: keep original intent but clarify and structure."
 
-def _verify_password(password: str, blob: bytes) -> bool:
-    raw = base64.b64decode(blob)
-    salt, stored = raw[:16], raw[16:]
-    return _derive_key(password, salt) == stored
+    # Compose a clean 'improved prompt'
+    improved = f"{text}\n\nImproved prompt: {parts[0]} {(' '.join(parts[1:]) + ' ') if len(parts) > 1 else ''}{tone_note}"
+    # Truncate if too long
+    if len(improved) > 1200:
+        improved = improved[:1200].rsplit(' ', 1)[0] + "..."
+    return improved
 
-def _set_admin_password(password: str):
-    with open(ADMIN_HASH_FILE, "wb") as f:
-        f.write(_generate_password_blob(password))
+def run_ollama_or_fallback(model: str, prompt_text: str, aggressiveness: float = 0.5, timeout: int = 60) -> str:
+    """
+    Try to run Ollama if available; otherwise return a local-rule-based rewrite.
+    Use 'aggressiveness' to change local behavior when Ollama not present.
+    """
+    if is_ollama_available():
+        try:
+            cli = shutil.which("ollama") or OLLAMA_CLI
+            proc = subprocess.run([cli, "run", model], input=prompt_text, text=True, capture_output=True, timeout=timeout)
+            if proc.returncode != 0:
+                # fall back to rule-based if CLI fails
+                return _local_rule_rewrite(prompt_text, aggressiveness)
+            out = proc.stdout.strip() or proc.stderr.strip()
+            return out
+        except Exception:
+            return _local_rule_rewrite(prompt_text, aggressiveness)
+    else:
+        # Ollama not present (Cloud) — use local heuristic improve
+        return _local_rule_rewrite(prompt_text, aggressiveness)
 
-def admin_password_set() -> bool:
-    return os.path.exists(ADMIN_HASH_FILE)
-
-def check_admin_password(password: str) -> bool:
-    if not admin_password_set():
-        return False
-    blob = open(ADMIN_HASH_FILE, "rb").read()
-    return _verify_password(password, blob)
-
-def _fernet(password: str) -> Fernet:
-    raw = base64.b64decode(open(ADMIN_HASH_FILE, "rb").read())
-    salt = raw[:16]
-    key = _derive_key(password, salt)
-    return Fernet(key)
-
-def _decrypt_logs(password: str) -> pd.DataFrame:
-    if not os.path.exists(ENCRYPTED_LOG_FILE):
-        cols = ["id","timestamp","session_id","raw_prompt","improved_prompt","final_prompt","accepted","rating","notes"]
-        return pd.DataFrame(columns=cols)
-    f = _fernet(password)
-    dec = f.decrypt(open(ENCRYPTED_LOG_FILE, "rb").read())
-    return pd.read_csv(io.BytesIO(dec))
-
-def _encrypt_logs(df: pd.DataFrame, password: str):
-    f = _fernet(password)
-    enc = f.encrypt(df.to_csv(index=False).encode())
-    tmp = ENCRYPTED_LOG_FILE + ".tmp"
-    open(tmp, "wb").write(enc)
-    os.replace(tmp, ENCRYPTED_LOG_FILE)
-
-def append_log(row: dict, password: str):
-    try:
-        df = _decrypt_logs(password)
-    except Exception:
-        df = pd.DataFrame(columns=list(row.keys()))
-    df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
-    _encrypt_logs(df, password)
-
-# ensure admin=root
-if not admin_password_set():
-    _set_admin_password(DEFAULT_ADMIN_PASSWORD)
-    df = pd.DataFrame(columns=["id","timestamp","session_id","raw_prompt","improved_prompt","final_prompt","accepted","rating","notes"])
-    f = _fernet(DEFAULT_ADMIN_PASSWORD)
-    enc = f.encrypt(df.to_csv(index=False).encode())
-    open(ENCRYPTED_LOG_FILE, "wb").write(enc)
-
-# ----------------------------
-# Ollama runner
-# ----------------------------
-def is_ollama_available():
-    return (shutil.which("ollama") is not None) or os.path.exists(OLLAMA_CLI)
-
-def run_ollama(model: str, text: str, timeout: int = 60) -> str:
-    if not is_ollama_available():
-        raise RuntimeError(f"Ollama not found at {OLLAMA_CLI}")
-    proc = subprocess.run([OLLAMA_CLI, "run", model], input=text, text=True, capture_output=True, timeout=timeout)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr or proc.stdout)
-    return proc.stdout.strip()
-
-# ----------------------------
-# TF-IDF dataset
-# ----------------------------
-@st.cache_resource
-def load_data():
-    csv_file = next((f for f in ["combined_prompts.csv","prompts.csv"] if os.path.exists(f)), None)
-    vec_file = next((f for f in ["vectorizer.pkl","vectorizer.pickle"] if os.path.exists(f)), None)
-    if not csv_file or not vec_file:
-        raise FileNotFoundError("Missing combined_prompts.csv or vectorizer.pkl")
-    df = pd.read_csv(csv_file)
-    with open(vec_file, "rb") as f:
-        vectorizer = pickle.load(f)
-    prompts = df["prompt"].astype(str).tolist()
-    vecs = vectorizer.transform(prompts)
-    return df, vectorizer, prompts, vecs
-
-try:
-    df, vectorizer, prompts, prompt_vecs = load_data()
-    load_error = None
-except Exception as e:
-    df = vectorizer = prompts = prompt_vecs = None
-    load_error = e
-
-def suggest_prompt_tfidf(user_input: str, top_n=7):
-    if vectorizer is None or prompt_vecs is None: return []
-    vec = vectorizer.transform([user_input])
-    sims = cosine_similarity(vec, prompt_vecs).flatten()
-    idx = sims.argsort()[-top_n:][::-1]
-    return [(prompts[i], float(sims[i])) for i in idx]
-
-# ----------------------------
-# LLM rescoring for suggestions
-# ----------------------------
-def llm_rescore(user_input: str, suggestions: List[Tuple[str, float]]) -> List[Tuple[str, float]]:
+def llm_rescore_or_fallback(user_input: str, suggestions: List[Tuple[str, float]], timeout: int = 15) -> List[Tuple[str, float]]:
+    """
+    If Ollama present, try to ask it to rescore candidate suggestions.
+    Otherwise, normalize TF-IDF scores as fallback.
+    Returns list of (text, score) where score is in [0,1].
+    """
     if not suggestions:
         return []
-    list_text = "\n".join([f"{i+1}. {s[0]}" for i, s in enumerate(suggestions)])
-    prompt = f"User prompt: {user_input}\n\nRate each of the following candidate prompts from 0 to 1 for relevance. Output only numbers:\n{list_text}\n\nScores:"
-    try:
-        out = run_ollama(DEFAULT_MODEL, prompt, timeout=30)
-        scores = []
-        for ln in out.splitlines():
-            try:
-                v = float(ln.strip())
-                scores.append(max(0.0, min(1.0, v)))
-            except Exception:
-                continue
-        if not scores:
-            return [(s[0], s[1]) for s in suggestions]
-        return [(s[0], round((s[1]*0.4 + scores[i]*0.6),3)) for i, s in enumerate(suggestions[:len(scores)])]
-    except Exception:
-        return suggestions
-
-# ----------------------------
-# Prompt builder
-# ----------------------------
-def build_prompt(raw: str, aggr: float) -> str:
-    a = max(0.0, min(1.0, aggr))
-    return (
-        "You are Lexica PromptWright. Improve prompts with clarity, structure, and intent. Return ONLY the improved prompt.\n\n"
-        f"Aggressiveness: {a}\n\nInput:\n{raw.strip()}\n\nOutput:"
-    )
-
-# ----------------------------
-# Streamlit UI
-# ----------------------------
-st.set_page_config(page_title="Lexica v4.2", page_icon="✨", layout="wide")
-
-st.markdown(f"""
-<style>
-.main .block-container {{ max-width:{APP_WIDTH}; }}
-:root {{ --bg:#fff; --text:#111827; --muted:#6b7280; --card:#fff; --accent:#111827; }}
-@media (prefers-color-scheme: dark) {{
-  :root {{ --bg:#0b1220; --text:#f8fafc; --muted:#9aa6b2; --card:#111827; }}
-}}
-body {{ background:var(--bg); color:var(--text); }}
-.section {{ background:var(--card); padding:16px; border-radius:12px; box-shadow:0 6px 20px rgba(0,0,0,0.06); }}
-.score {{ background:#eef7ff; color:#0366d6; padding:3px 7px; border-radius:8px; }}
-</style>
-""", unsafe_allow_html=True)
-
-st.markdown("<h1 style='text-align:center;'>✨ Lexica</h1>", unsafe_allow_html=True)
-st.markdown("<p style='text-align:center;color:var(--muted)'>Smarter Prompts • Local Gemma 3:4B • Auto-Regenerate on Reject</p>", unsafe_allow_html=True)
-
-col1, col2 = st.columns([3,1])
-with col1:
-    user_input = st.text_area("✍️ Enter your prompt", placeholder="e.g. Write a sci-fi story with a twist", height=180)
-with col2:
-    aggressiveness = st.slider("Aggressiveness", 0.0, 1.0, 0.5, step=0.05)
-    timeout_s = st.number_input("Timeout (s)", 10, 600, 60)
-gen = st.button("✨ Generate (Gemma + Suggestions)")
-
-if "attempt" not in st.session_state:
-    st.session_state.attempt = 0
-if "candidate" not in st.session_state:
-    st.session_state.candidate = ""
-if "suggestions" not in st.session_state:
-    st.session_state.suggestions = []
-
-def generate_all(raw, aggr):
-    gemma_out = run_ollama(DEFAULT_MODEL, build_prompt(raw, aggr), timeout=int(timeout_s))
-    if "Output:" in gemma_out:
-        gemma_out = gemma_out.split("Output:")[-1].strip()
-    tfidf = suggest_prompt_tfidf(raw)
-    rescored = llm_rescore(raw, tfidf)
-    return gemma_out, rescored
-
-# --- Generate
-if gen:
-    if not user_input.strip():
-        st.warning("Enter a prompt first.")
-    else:
-        st.session_state.attempt = 0
+    if is_ollama_available():
+        # Build a light rating prompt — similar to your LLM rating function
+        items_text = "\n".join([f"{i+1}. {s[0]}" for i, s in enumerate(suggestions)])
+        rating_prompt = (
+            "You are an assistant that rates relevance from 0 (not relevant) to 1 (perfectly relevant).\n"
+            f"User prompt: {user_input}\nCandidates:\n{items_text}\n\nReturn only newline-separated numbers between 0 and 1."
+        )
         try:
-            cleaned, suggestions = generate_all(user_input, aggressiveness)
-            st.session_state.candidate = cleaned
-            st.session_state.suggestions = suggestions
-        except Exception as e:
-            st.error(f"Error: {e}")
+            out = run_ollama_or_fallback(DEFAULT_MODEL, rating_prompt, aggressiveness=0.5, timeout=timeout)
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            parsed = []
+            for ln in lines[: len(suggestions) ]:
+                # extract float from line
+                found = None
+                for token in ln.replace(")", " ").replace(":", " ").split():
+                    try:
+                        v = float(token)
+                        if 0.0 <= v <= 1.0:
+                            found = v
+                            break
+                    except Exception:
+                        continue
+                parsed.append(found)
+            # combine parsed scores with tfidf fallback
+            tfidf_vals = [s[1] for s in suggestions]
+            min_t, max_t = min(tfidf_vals), max(tfidf_vals)
+            def norm_tf(x):
+                return 0.0 if max_t == min_t else (x - min_t) / (max_t - min_t)
+            combined = []
+            for i, s in enumerate(suggestions):
+                tf = norm_tf(s[1])
+                lm = parsed[i] if i < len(parsed) and parsed[i] is not None else tf
+                score = round(0.55 * lm + 0.45 * tf, 3)
+                combined.append((s[0], score))
+            combined.sort(key=lambda x: x[1], reverse=True)
+            return combined
+        except Exception:
+            # fallback to normed tfidf
+            pass
 
-# --- Display result
-if st.session_state.candidate:
-    st.markdown("<div class='section'>", unsafe_allow_html=True)
-    st.markdown("### ✨ Gemma Improved Prompt")
-    edited = st.text_area("Edit (optional)", st.session_state.candidate, height=180, key="edit")
+    # fallback when Ollama absent or fails — normalize tfidf
+    tfidf_vals = [s[1] for s in suggestions]
+    min_t, max_t = min(tfidf_vals), max(tfidf_vals)
+    def norm_tf(x):
+        return 0.0 if max_t == min_t else (x - min_t) / (max_t - min_t)
+    combined = [(s[0], round(norm_tf(s[1]), 3)) for s in suggestions]
+    combined.sort(key=lambda x: x[1], reverse=True)
+    return combined
 
-    c1, c2 = st.columns([1,1])
-    # Accept
-    with c1:
-        if st.button("✅ Accept"):
-            try:
-                pw = DEFAULT_ADMIN_PASSWORD
-                row = {
-                    "id": str(uuid.uuid4()),
-                    "timestamp": int(time.time()),
-                    "session_id": str(uuid.uuid4())[:8],
-                    "raw_prompt": user_input,
-                    "improved_prompt": st.session_state.candidate,
-                    "final_prompt": edited,
-                    "accepted": 1,
-                    "rating": None,
-                    "notes": ""
-                }
-                append_log(row, pw)
-                st.success("Saved (encrypted).")
-                st.session_state.candidate = ""
-                st.session_state.suggestions = []
-            except Exception as e:
-                st.error(f"Save failed: {e}")
-    # Reject (auto regen)
-    with c2:
-        if st.button("❌ Reject & Regenerate"):
-            st.session_state.attempt += 1
-            if st.session_state.attempt > MAX_REGEN_ATTEMPTS:
-                st.warning("Max regeneration attempts reached.")
-            else:
-                new_aggr = min(1.0, aggressiveness + 0.15 * st.session_state.attempt)
-                st.info(f"Regenerating (aggr={new_aggr:.2f}) ...")
-                try:
-                    cleaned, suggestions = generate_all(user_input, new_aggr)
-                    st.session_state.candidate = cleaned
-                    st.session_state.suggestions = suggestions
-                    # ✅ Proper rerun refresh using query_params (no deprecation)
-                    st.query_params["_"] = str(time.time())
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Regeneration failed: {e}")
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    # Suggestions
-    st.markdown("<div class='section' style='margin-top:12px;'>", unsafe_allow_html=True)
-    st.markdown("### 🔎 Suggestions (LLM + TF-IDF scores)")
-    if st.session_state.suggestions:
-        for s, sc in st.session_state.suggestions:
-            st.markdown(f"<div class='result'><span class='score'>{sc:.3f}</span>&nbsp;&nbsp;{s}</div>", unsafe_allow_html=True)
-    else:
-        st.markdown("<p style='color:var(--muted)'>No suggestions available.</p>", unsafe_allow_html=True)
-    st.markdown("</div>", unsafe_allow_html=True)
-
-# --- Admin logs (view/export)
-st.markdown("<hr>", unsafe_allow_html=True)
-with st.expander("🔐 Admin Logs (password: root)"):
-    try:
-        df_logs = _decrypt_logs(DEFAULT_ADMIN_PASSWORD)
-        if df_logs.empty:
-            st.info("No logs yet.")
-        else:
-            st.dataframe(df_logs.sort_values("timestamp", ascending=False))
-            csvb = df_logs.to_csv(index=False).encode()
-            st.download_button("Export CSV", csvb, "lexica_logs.csv")
-    except Exception as e:
-        st.error(f"Could not decrypt logs: {e}")
-
-# Footer
-info = {
-    "OS": f"{platform.system()} {platform.release()}",
-    "Machine": platform.machine(),
-    "Python": platform.python_version(),
-    "CPU": os.cpu_count(),
-    "Model": DEFAULT_MODEL
-}
-cols = st.columns(len(info))
-for i,(k,v) in enumerate(info.items()):
-    cols[i].markdown(f"**{k}**\n{v}")
-st.markdown("<div style='text-align:center;color:var(--muted);margin-top:10px;'>© 2025 Lexica — Built by Virat Dhama</div>", unsafe_allow_html=True)
+# ---------------------------
+# Usage notes in the main flow:
+# - Replace calls to run_ollama_simple(...) with run_ollama_or_fallback(..., aggressiveness)
+# - Replace llm_rescore(...) calls with llm_rescore_or_fallback(...)
+# Example:
+#   cleaned = run_ollama_or_fallback(DEFAULT_MODEL, improver_prompt, aggressiveness=aggr, timeout=60)
+#   suggestions = suggest_prompt_tfidf(raw)
+#   suggestions = llm_rescore_or_fallback(raw, suggestions)
+# ---------------------------
